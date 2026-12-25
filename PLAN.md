@@ -1,6 +1,6 @@
 # Scream Jar: plan
 
-Status: v1 and "scream with a stranger" are built. See "To check on real devices" before launch.
+Status: v1 and "play a stranger" (scream or smash) are built. See "To check on real devices" before launch.
 
 ## Screens
 

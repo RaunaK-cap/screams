@@ -1,4 +1,5 @@
-import { type Finish, PING_MS, type ToPage, type ToServer } from './protocol'
+import { type Finish, type Game, PING_MS, type ToPage, type ToServer } from './protocol'
+import { BROKEN, brokenness } from './race'
 import { LETTER_SECONDS, NEW_SCREAM, type Scream, stepScream } from './scream'
 
 /** The line to the matchmaking server. */
@@ -51,14 +52,23 @@ export class Opponent {
   private heard = { level: 0, pressure: 0 }
   private saved: Finish | null
   private replay: Scream = NEW_SCREAM
+  private game: Game
 
-  constructor(saved: Finish | null) {
+  constructor(saved: Finish | null, game: Game) {
     this.saved = saved
+    this.game = game
   }
 
   hear(level: number, pressure: number) {
     this.heard = { level, pressure }
     if (level > 0.06) this.letters = [...this.letters, level]
+  }
+
+  /** Ends a saved race early, because you broke yours first. */
+  stop() {
+    if (!this.saved || this.finish) return
+    const { time, letters } = this.replay
+    this.finish = { score: brokenness(this.pressure), time: Math.round(time * 1000) / 1000, letters }
   }
 
   /** Call every frame while screaming. Returns true on the frame their jar bursts. */
@@ -77,6 +87,7 @@ export class Opponent {
     if (!this.finish) return false
     this.letters = this.finish.letters
     this.level = 0
+    if (this.finish.score < BROKEN) this.pressure = this.finish.score / BROKEN
     this.sinceBurst = 0
     return true
   }
@@ -85,7 +96,9 @@ export class Opponent {
     const loudness = saved.letters[Math.floor(this.replay.voiced / LETTER_SECONDS)] ?? 0
     this.replay = stepScream(this.replay, dt, loudness)
     this.level = this.replay.level
-    this.pressure = this.replay.pressure
+    // Taps fill a jar steadily, however hard they sound.
+    const steady = ((this.replay.time / saved.time) * saved.score) / BROKEN
+    this.pressure = this.game === 'smash' ? Math.min(1, steady) : this.replay.pressure
     this.letters = this.replay.letters
     if (this.replay.time >= saved.time) this.finish = saved
   }

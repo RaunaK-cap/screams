@@ -1,22 +1,27 @@
-import { COUNTDOWN_MS, type Finish, PING_MS, type ToPage, type ToServer } from '../src/lib/protocol'
+import { COUNTDOWN_MS, type Finish, type Game, PING_MS, type ToPage, type ToServer } from '../src/lib/protocol'
+import { BROKEN } from '../src/lib/race'
 
-export type SavedScream = Finish & { country: string | null }
+export type SavedScream = Finish & { country: string | null; game: Game }
 
+/** For each game. */
 const MOST_SAVED = 200
-/** Quieter screams make dull opponents. */
-const WORTH_SAVING = 20
+/** Whispers and unbroken jars make dull opponents. */
+const WORTH_SAVING = { scream: 20, smash: BROKEN }
+/** No thumb is faster than this, so any quicker time is made up. */
+const FASTEST_SMASH_SECONDS = 1.5
 /** A player who has missed two pings has probably gone. */
 const GONE_AFTER_MS = PING_MS * 2.5
 /** Far more than the page ever sends. */
 const MOST_PER_SECOND = 25
 
 export class Player {
+  game: Game = 'scream'
   opponent: Player | null = null
   /** The match has started and this player has not finished. */
   playing = false
   wantsRematch = false
-  /** Their own last scream, so they are never matched against themselves. */
-  ownScream: SavedScream | null = null
+  /** Their own last turn, so they are never matched against themselves. */
+  ownTurn: SavedScream | null = null
   lastSeen = 0
   private windowStart = 0
   private sentInWindow = 0
@@ -56,7 +61,7 @@ export class Lobby {
     if (player.tooChatty(now)) return
     switch (message.type) {
       case 'find':
-        return this.find(player)
+        return this.find(player, message.game)
       case 'saved':
         return this.playSaved(player)
       case 'level':
@@ -74,13 +79,16 @@ export class Lobby {
     this.part(player)
   }
 
-  private find(player: Player) {
+  private find(player: Player, game: Game) {
     this.leave(player)
+    player.game = game
     const now = this.now()
     this.queue = this.queue.filter((other) => now - other.lastSeen < GONE_AFTER_MS)
-    const other = this.queue.shift()
-    if (other) this.match(player, other)
-    else {
+    const other = this.queue.find((waiting) => waiting.game === game)
+    if (other) {
+      this.queue = this.queue.filter((waiting) => waiting !== other)
+      this.match(player, other)
+    } else {
       this.queue.push(player)
       player.send({ type: 'waiting', saved: this.choicesFor(player).length > 0 })
     }
@@ -107,28 +115,34 @@ export class Lobby {
     const choices = this.choicesFor(player)
     if (choices.length === 0) return
     this.leave(player)
-    const { country, ...scream } = choices[Math.floor(Math.random() * choices.length)]
+    const { country, score, time, letters } = choices[Math.floor(Math.random() * choices.length)]
     player.playing = true
     player.send({
       type: 'matched',
       you: player.country,
       them: country,
       startIn: COUNTDOWN_MS,
-      saved: scream,
+      saved: { score, time, letters },
     })
   }
 
   private choicesFor(player: Player) {
-    return this.saved.filter((scream) => scream !== player.ownScream)
+    return this.saved.filter((turn) => turn.game === player.game && turn !== player.ownTurn)
   }
 
-  private finish(player: Player, { score, time, letters }: Finish) {
+  private finish(player: Player, { score, time: claimed, letters }: Finish) {
     if (!player.playing) return
     player.playing = false
+    const { game, country } = player
+    const madeUp = game === 'smash' && score === BROKEN && claimed < FASTEST_SMASH_SECONDS
+    const time = madeUp ? FASTEST_SMASH_SECONDS : claimed
     player.opponent?.send({ type: 'finish', score, time, letters })
-    if (score < WORTH_SAVING) return
-    player.ownScream = { country: player.country, score, time, letters }
-    this.saved = [...this.saved, player.ownScream].slice(-MOST_SAVED)
+    if (madeUp || score < WORTH_SAVING[game]) return
+    player.ownTurn = { game, country, score, time, letters }
+    const [same, others] = [true, false].map((wanted) =>
+      this.saved.filter((turn) => (turn.game === game) === wanted),
+    )
+    this.saved = [...others, ...same.slice(1 - MOST_SAVED), player.ownTurn]
     this.save(this.saved)
   }
 

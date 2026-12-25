@@ -1,7 +1,11 @@
 /** What the page and the matchmaking server say to each other, as JSON. */
 
-/** One finished scream. This, plus the country, is all that ever leaves the device. */
+/** Scream: the louder one wins. Smash: the first to tap their jar to pieces wins. */
+export type Game = 'scream' | 'smash'
+
+/** One finished turn. This, plus the country, is all that ever leaves the device. */
 export type Finish = {
+  /** Scream power, or in a smash how broken the jar got. 100 is the most in both. */
   score: number
   /** Seconds until the jar burst. Settles equal scores. */
   time: number
@@ -10,7 +14,7 @@ export type Finish = {
 }
 
 export type ToServer =
-  | { type: 'find' }
+  | { type: 'find'; game: Game }
   | { type: 'saved' }
   | { type: 'level'; level: number; pressure: number }
   | ({ type: 'finish' } & Finish)
@@ -18,7 +22,7 @@ export type ToServer =
   | { type: 'ping' }
 
 export type ToPage =
-  /** Nobody is free yet. `saved` says whether there is an earlier scream to face. */
+  /** Nobody is free yet. `saved` says whether there is an earlier turn to face. */
   | { type: 'waiting'; saved: boolean }
   | {
       type: 'matched'
@@ -27,7 +31,7 @@ export type ToPage =
       them: string | null
       /** Milliseconds until both scream. */
       startIn: number
-      /** Set when the opponent is an earlier scream and not a live person. */
+      /** Set when the opponent is an earlier turn and not a live person. */
       saved: Finish | null
     }
   | { type: 'level'; level: number; pressure: number }
@@ -54,6 +58,8 @@ export function parseToServer(raw: unknown): ToServer | null {
   }
   switch (message?.type) {
     case 'find':
+      if (message.game !== 'scream' && message.game !== 'smash') return null
+      return { type: 'find', game: message.game }
     case 'saved':
     case 'rematch':
     case 'ping':
@@ -76,6 +82,6 @@ export function parseToServer(raw: unknown): ToServer | null {
 /** Higher score wins. On equal scores, the jar that burst first does. */
 export function verdict(mine: Finish, theirs: Finish): 'win' | 'lose' | 'draw' {
   if (mine.score !== theirs.score) return mine.score > theirs.score ? 'win' : 'lose'
-  if (Math.abs(mine.time - theirs.time) < 0.05) return 'draw'
+  if (Math.abs(mine.time - theirs.time) < 0.001) return 'draw'
   return mine.time < theirs.time ? 'win' : 'lose'
 }

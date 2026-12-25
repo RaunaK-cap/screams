@@ -1,6 +1,7 @@
 import { someoneIn } from './country'
 import { drawLetters, FONT } from './letters'
-import type { Finish } from './protocol'
+import type { Finish, Game } from './protocol'
+import { BROKEN } from './race'
 import type { Theme } from './themes'
 
 export type Result = {
@@ -13,8 +14,10 @@ export type Result = {
 }
 
 export type DuelResult = {
+  game: Game
   /** Country code, or null when unknown. */
   them: string | null
+  mine: Finish
   theirs: Finish
   /** `left` means they went before finishing. */
   outcome: 'win' | 'lose' | 'draw' | 'left'
@@ -22,10 +25,21 @@ export type DuelResult = {
   saved: boolean
 }
 
-export function duelHeadline({ them, outcome }: DuelResult) {
+/** "4.21 seconds" for a broken jar, "82% broken" for one that held. */
+export const smashed = ({ score, time }: Finish) =>
+  score === BROKEN ? `${time.toFixed(2)} seconds` : `${score}% broken`
+
+/** A score short enough to sit under a jar. */
+export const shortScore = (game: Game, { score, time }: Finish) => {
+  if (game === 'scream') return String(score)
+  return score === BROKEN ? `${time.toFixed(2)}s` : `${score}%`
+}
+
+export function duelHeadline({ game, them, outcome }: DuelResult) {
   const someone = someoneIn(them)
-  if (outcome === 'win') return `I out-screamed ${someone}`
-  if (outcome === 'lose') return `${someone[0].toUpperCase()}${someone.slice(1)} out-screamed me`
+  const beat = game === 'scream' ? 'out-screamed' : 'out-smashed'
+  if (outcome === 'win') return `I ${beat} ${someone}`
+  if (outcome === 'lose') return `${someone[0].toUpperCase()}${someone.slice(1)} ${beat} me`
   if (outcome === 'draw') return `I tied with ${someone}`
   return `I scared off ${someone}`
 }
@@ -54,8 +68,8 @@ export function drawCard(result: Result, theme: Theme, blast: HTMLCanvasElement 
   const box = { x: 24, y: 130, width: WIDTH - 48, height: 780 }
   if (duel) {
     const width = WIDTH / 2 - 36
-    drawLetters(context, result.letters, false, { ...box, width })
-    drawLetters(context, duel.theirs.letters, false, { ...box, x: WIDTH / 2 + 12, width })
+    drawLetters(context, result.letters, result.quiet, { ...box, width })
+    drawLetters(context, duel.theirs.letters, result.quiet, { ...box, x: WIDTH / 2 + 12, width })
   } else drawLetters(context, result.letters, result.quiet, box)
 
   if (blast) {
@@ -79,14 +93,13 @@ export function drawCard(result: Result, theme: Theme, blast: HTMLCanvasElement 
   context.font = `800 40px ${FONT}`
   context.fillText('Scream Jar', MARGIN, 104)
 
-  const score = String(result.score)
+  const [score, beside] = bigNumber(result)
   context.font = `900 210px ${FONT}`
   const scoreWidth = context.measureText(score).width
   context.fillStyle = theme.lid
   context.fillText(score, MARGIN - 8, 1096)
   context.fillStyle = CREAM
   context.font = `700 40px ${FONT}`
-  const beside = duel && duel.outcome !== 'left' ? `to ${duel.theirs.score}` : 'scream power'
   context.fillText(beside, MARGIN + scoreWidth + 12, 1096)
 
   const headline = duel ? duelHeadline(duel) : result.rank
@@ -106,12 +119,26 @@ export function drawCard(result: Result, theme: Theme, blast: HTMLCanvasElement 
   return canvas
 }
 
+/** The number the card is built around, and the words beside it. */
+function bigNumber({ score, duel }: Result): [string, string] {
+  if (duel?.game === 'smash') {
+    const { mine } = duel
+    return mine.score === BROKEN ? [mine.time.toFixed(2), 'seconds'] : [`${mine.score}%`, 'broken']
+  }
+  return [String(score), duel && duel.outcome !== 'left' ? `to ${duel.theirs.score}` : 'scream power']
+}
+
 export const toFile = (canvas: HTMLCanvasElement) =>
   new Promise<File | null>((resolve) => {
     canvas.toBlob((blob) => resolve(blob && new File([blob], 'scream-jar.png', { type: 'image/png' })), 'image/png')
   })
 
 export function shareText({ score, rank, target, quiet, duel }: Result) {
+  if (duel?.game === 'smash') {
+    const { mine, theirs } = duel
+    if (duel.outcome === 'left') return `${duelHeadline(duel)}.`
+    return `${duelHeadline(duel)}. Me: ${smashed(mine)}. Them: ${smashed(theirs)}.`
+  }
   if (duel?.outcome === 'left') return `${duelHeadline(duel)}. Scream power ${score}.`
   if (duel) return `${duelHeadline(duel)}, ${score} to ${duel.theirs.score}.`
   const at = target ? ` at ${target}` : ''
