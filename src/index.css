@@ -76,6 +76,20 @@ body {
   }
 }
 
+@utility ring-button {
+  cursor: pointer;
+  border-radius: 0.6rem;
+  border: 2px solid var(--color-lid);
+  color: var(--color-lid);
+  padding: 0.7rem 1.4rem 0.65rem;
+  font-size: 1.125rem;
+  font-weight: 750;
+  transition: background 150ms;
+  &:hover {
+    background: color-mix(in oklab, var(--color-lid) 16%, transparent);
+  }
+}
+
 @utility text-button {
   cursor: pointer;
   padding: 0.75rem 0;

@@ -2,8 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Mic } from './audio/mic'
 import { Speaker } from './audio/speaker'
 import { Panel, Problem, SmashSurface, TargetField } from './components'
+import { DuelResultPanel, Names, Search } from './duelScreens'
+import { countryTitle } from './lib/country'
+import { DuelLink, Opponent } from './lib/duel'
 import { drawLetters, FONT } from './lib/letters'
 import { GATHER_SECONDS } from './lib/layout'
+import { type Finish, type ToPage, verdict } from './lib/protocol'
 import {
   fadeTaps,
   NEW_SCREAM,
@@ -15,30 +19,57 @@ import {
   TAP_KICK,
 } from './lib/scream'
 import { drawCard, type Result, share, toFile } from './lib/share'
-import { applyTheme, darken, loadDark, saveDark, themeForVisit } from './lib/themes'
+import { applyTheme, darken, loadDark, pickTheme, saveDark, themeForVisit } from './lib/themes'
 import type { JarScene } from './scene/scene'
 
-/** intro → gather → hush → scream → blast → result → gather */
+/**
+ * Alone: intro → gather → hush → scream → blast → result → gather
+ * With a stranger: intro → gather → search → versus → scream → blast → result
+ */
 type Phase =
   | 'intro'
   | 'gather'
   | 'hush'
+  | 'search'
+  | 'versus'
   | 'scream'
   | 'blast'
   | 'result'
   | 'blocked'
   | 'no-mic'
   | 'heard-nothing'
+  | 'offline'
+
+/** `next` looks for a new stranger, `rematch` asks the same one again. */
+type Mode = 'solo' | 'quiet' | 'next' | 'rematch'
+
+type Match = {
+  them: string | null
+  saved: boolean
+  opponent: Opponent
+  /** Clock time at which both start screaming. */
+  startsAt: number
+  mine: Finish | null
+}
 
 /** How long the room is measured before the scream. */
 const HUSH_SECONDS = 1.3
 const BLAST_SECONDS = 2.6
 /** When the picture for sharing is taken: the pieces are out but still close. */
 const SNAPSHOT_AT = 0.3
+/** The room is measured at the end of the countdown, after the page goes quiet. */
+const VERSUS_HUSH_SECONDS = 1.8
+const LEVEL_EVERY_SECONDS = 0.2
+/** A scream takes 10 seconds at most, so by now a silent stranger has gone. */
+const GIVE_UP_MS = 15_000
+/** How long to look for someone live before suggesting a saved scream. */
+const SLOW_SEARCH_SECONDS = 8
 
 // Chosen once per page load, outside React so re-renders can't change it.
 const theme = themeForVisit()
 const darkTheme = darken(theme)
+/** The stranger's jar is another flavour, so the two never look alike. */
+const theirTheme = pickTheme(theme.name)
 const startsDark = loadDark()
 applyTheme(startsDark ? darkTheme : theme)
 
@@ -55,6 +86,14 @@ export default function App() {
   const [muted, setMuted] = useState(false)
   const [dark, setDark] = useState(startsDark)
   const [result, setResult] = useState<Result | null>(null)
+  const [mode, setMode] = useState<Mode>('solo')
+  const [versus, setVersus] = useState<{ them: string | null; saved: boolean } | null>(null)
+  const [scores, setScores] = useState<{ me: number | null; them: number | null }>({ me: null, them: null })
+  const [count, setCount] = useState(0)
+  const [slow, setSlow] = useState(false)
+  const [savedReady, setSavedReady] = useState(false)
+  const [connected, setConnected] = useState(false)
+  const [theyWantRematch, setTheyWantRematch] = useState(false)
 
   const container = useRef<HTMLDivElement>(null)
   const lettering = useRef<HTMLCanvasElement>(null)
@@ -77,6 +116,12 @@ export default function App() {
     tapEnergy: 0,
     lettersDrawn: 0,
     snapshot: null as HTMLCanvasElement | null,
+    mode: 'solo' as Mode,
+    link: null as DuelLink | null,
+    match: null as Match | null,
+    count: 0,
+    slow: false,
+    sinceLevel: 0,
   })
 
   const goTo = useCallback((next: Phase) => {
@@ -92,6 +137,17 @@ export default function App() {
     speaker.current?.stopListening()
   }, [])
 
+  /** Hangs up on the stranger and puts their jar away. */
+  const endDuel = useCallback(() => {
+    const state = live.current
+    state.link?.close()
+    state.link = null
+    state.match = null
+    scene.current?.setDuel(false)
+    setConnected(false)
+    setVersus(null)
+  }, [])
+
   const paintLetters = useCallback(() => {
     const canvas = lettering.current
     const context = canvas?.getContext('2d')
@@ -104,8 +160,14 @@ export default function App() {
       canvas.height = height
     }
     context.clearRect(0, 0, width, height)
-    const { scream, quiet, dark } = live.current
+    const { scream, quiet, dark, match } = live.current
     context.fillStyle = (dark ? darkTheme : theme).shout
+    if (match) {
+      const box = { y: height * 0.16, width: width * 0.47, height: height * 0.64 }
+      drawLetters(context, scream.letters, false, { ...box, x: width * 0.015 })
+      drawLetters(context, match.opponent.letters, false, { ...box, x: width * 0.515 })
+      return
+    }
     drawLetters(context, scream.letters, quiet, {
       x: width * 0.02,
       y: height * 0.09,
@@ -130,30 +192,156 @@ export default function App() {
         if (disposed) return
         const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
         const created = new JarScene(element, reduced, theme)
-        created.setLabel(state.target)
+        created.mine.setLabel(state.target)
         // Start may have been pressed while this was still loading.
-        if (state.phase !== 'intro') created.gather()
+        if (state.phase !== 'intro') created.mine.gather()
         scene.current = created
       })
       // The game still works without the jar: the lettering shows the scream.
       .catch((error: unknown) => console.error('Could not start the 3D scene', error))
 
-    const burst = () => {
-      const score = scoreOf(state.scream)
+    const finish = (burst: boolean) => {
+      const { scream, match } = state
+      const score = burst ? scoreOf(scream) : 0
       closeMic()
-      scene.current?.shatter(score / 100)
-      speakers.blast(score / 100)
-      vibrate(score > 60 ? [60, 40, 160] : [40])
+      if (burst) {
+        scene.current?.mine.shatter(score / 100)
+        speakers.blast(score / 100)
+        vibrate(score > 60 ? [60, 40, 160] : [40])
+      }
       state.snapshot = null
       picture.current = null
-      setResult({
-        score,
-        rank: rankOf(score, state.quiet),
-        target: state.target,
-        quiet: state.quiet,
-        letters: state.scream.letters,
-      })
+      if (match) {
+        match.mine = { score, time: scream.time, letters: scream.letters }
+        state.link?.send({
+          type: 'finish',
+          score,
+          time: Math.round(scream.time * 1000) / 1000,
+          letters: scream.letters.map((loud) => Math.round(loud * 100) / 100),
+        })
+        setScores((scores) => ({ ...scores, me: score }))
+      } else {
+        setResult({
+          score,
+          rank: rankOf(score, state.quiet),
+          target: state.target,
+          quiet: state.quiet,
+          letters: scream.letters,
+          duel: null,
+        })
+      }
       goTo('blast')
+    }
+
+    /** Keeps the stranger's jar moving while either of you is still going. */
+    const followOpponent = (dt: number, { opponent }: Match) => {
+      const burst = opponent.step(dt)
+      paintLetters()
+      if (!burst || !opponent.finish) return
+      const { score } = opponent.finish
+      if (score > 0) {
+        scene.current?.theirs?.shatter(score / 100)
+        // Their blast would land in your microphone and count as your scream.
+        if (!state.mic) speakers.blast(score / 100)
+      }
+      setScores((scores) => ({ ...scores, them: score }))
+    }
+
+    /** Shows the result once both jars have had their moment. */
+    const settle = ({ mine, opponent, them, saved, startsAt }: Match) => {
+      if (!mine || state.elapsed < BLAST_SECONDS) return
+      const landed = opponent.sinceBurst !== null && opponent.sinceBurst > BLAST_SECONDS * 0.7
+      const gone = !opponent.finish && performance.now() - startsAt > GIVE_UP_MS
+      if (!landed && !gone) return
+      const theirs = opponent.finish ?? { score: 0, time: 0, letters: opponent.letters }
+      setResult({
+        score: mine.score,
+        rank: rankOf(mine.score, false),
+        target: '',
+        quiet: false,
+        letters: mine.letters,
+        duel: { them, theirs, saved, outcome: gone ? 'left' : verdict(mine, theirs) },
+      })
+      goTo('result')
+    }
+
+    const countDown = ({ startsAt }: Match) => {
+      const left = (startsAt - performance.now()) / 1000
+      if (left < VERSUS_HUSH_SECONDS) state.mic?.measureRoom()
+      const count = Math.max(1, Math.ceil(left))
+      if (count !== state.count) {
+        state.count = count
+        setCount(count)
+      }
+      if (left <= 0) goTo('scream')
+    }
+
+    const lose = () => {
+      closeMic()
+      endDuel()
+      goTo('offline')
+    }
+
+    const meet = (them: string | null, saved: Finish | null, startIn: number) => {
+      const opponent = new Opponent(saved)
+      state.match = { them, saved: saved !== null, opponent, startsAt: performance.now() + startIn, mine: null }
+      state.count = 0
+      setVersus({ them, saved: saved !== null })
+      setScores({ me: null, them: null })
+      scene.current?.theirs?.setLabel(countryTitle(them))
+      scene.current?.setDuel(true)
+      scene.current?.theirs?.gather()
+      speakers.gather()
+      vibrate(30)
+      goTo('versus')
+    }
+
+    const onMessage = (message: ToPage) => {
+      const { match, phase } = state
+      switch (message.type) {
+        case 'waiting':
+          return setSavedReady(message.saved)
+        case 'matched':
+          if (phase === 'search') meet(message.them, message.saved, message.startIn)
+          return
+        case 'level':
+          return match?.opponent.hear(message.level, message.pressure)
+        case 'finish':
+          if (match) match.opponent.finish = message
+          return
+        case 'rematch':
+          return setTheyWantRematch(true)
+        case 'left':
+          setConnected(false)
+          setTheyWantRematch(false)
+          if (phase === 'versus' || (phase === 'search' && state.mode === 'rematch')) {
+            // Nobody has screamed yet, so just find someone else.
+            state.mode = 'next'
+            setMode('next')
+            beginSearch()
+          } else if (match && !match.opponent.finish) match.startsAt = -Infinity
+      }
+    }
+
+    const beginSearch = () => {
+      if (state.mode === 'next') {
+        state.match = null
+        setVersus(null)
+        scene.current?.setDuel(false)
+      }
+      // Built here, while nothing much is moving, so the match itself is smooth.
+      scene.current?.prepareOpponent(theirTheme)
+      state.slow = false
+      setSlow(false)
+      setSavedReady(false)
+      setConnected(true)
+      goTo('search')
+      state.link ??= new DuelLink(onMessage, () => {
+        state.link = null
+        setConnected(false)
+        if (state.phase !== 'result') lose()
+      })
+      state.link.send({ type: state.mode === 'rematch' ? 'rematch' : 'find' })
     }
 
     const scream = (dt: number) => {
@@ -162,13 +350,18 @@ export default function App() {
       state.scream = stepScream(state.scream, dt, input)
       const { level, letters } = state.scream
       if (letters.length > 0 && state.lettersDrawn === 0) setStarted(true)
-      if (letters.length > 0) paintLetters()
+      if (letters.length > 0 && !state.match) paintLetters()
       state.lettersDrawn = letters.length
       if (prompt.current) prompt.current.style.fontStretch = `${50 + Math.sqrt(level) * 100}%`
 
       const ending = outcome(state.scream)
-      if (ending === 'burst') burst()
-      if (ending === 'heard-nothing') {
+      state.sinceLevel += dt
+      if (state.match && !ending && state.sinceLevel >= LEVEL_EVERY_SECONDS) {
+        state.sinceLevel = 0
+        state.link?.send({ type: 'level', level, pressure: state.scream.pressure })
+      }
+      if (ending === 'burst' || (ending && state.match)) finish(ending === 'burst')
+      else if (ending === 'heard-nothing') {
         closeMic()
         goTo('heard-nothing')
       }
@@ -181,17 +374,38 @@ export default function App() {
       state.elapsed += dt
       if (state.phase === 'gather' && state.elapsed >= GATHER_SECONDS) {
         if (state.quiet) goTo('scream')
-        else if (state.mic) goTo('hush')
-        else setWaiting(true)
+        else if (!state.mic) setWaiting(true)
+        else if (state.mode === 'solo') goTo('hush')
+        else beginSearch()
       } else if (state.phase === 'hush') {
         // Skip the start, which can still hold the last of the page's own sound.
         if (state.elapsed > 0.3) state.mic?.measureRoom()
         if (state.elapsed >= HUSH_SECONDS) goTo('scream')
-      } else if (state.phase === 'scream') scream(dt)
-      else if (state.phase === 'blast' && state.elapsed >= BLAST_SECONDS) goTo('result')
+      } else if (state.phase === 'search') {
+        if (!state.slow && state.elapsed >= SLOW_SEARCH_SECONDS) {
+          state.slow = true
+          setSlow(true)
+        }
+      } else if (state.phase === 'versus' && state.match) countDown(state.match)
+      else if (state.phase === 'scream') scream(dt)
+      else if (state.phase === 'blast') {
+        if (state.match) settle(state.match)
+        else if (state.elapsed >= BLAST_SECONDS) goTo('result')
+      }
 
-      const listening = state.phase === 'scream'
-      scene.current?.render(dt, listening ? state.scream.level : 0, listening ? state.scream.pressure : 0)
+      const { match } = state
+      if (match && (state.phase === 'scream' || state.phase === 'blast')) followOpponent(dt, match)
+      const stage = scene.current
+      if (stage) {
+        const listening = state.phase === 'scream'
+        stage.mine.level = listening ? state.scream.level : 0
+        stage.mine.pressure = listening ? state.scream.pressure : 0
+        if (stage.theirs) {
+          stage.theirs.level = match?.opponent.level ?? 0
+          stage.theirs.pressure = match?.opponent.pressure ?? 0
+        }
+        stage.render(dt)
+      }
       if (state.phase === 'blast' && !state.snapshot && state.elapsed >= SNAPSHOT_AT) {
         state.snapshot = scene.current?.snapshot() ?? null
       }
@@ -215,7 +429,8 @@ export default function App() {
     const onVisibility = () => {
       const { phase } = state
       if (!document.hidden || state.quiet) return
-      if (phase === 'gather' || phase === 'hush' || phase === 'scream') {
+      if (phase === 'search' || phase === 'versus' || (phase === 'scream' && state.match)) lose()
+      else if (phase === 'gather' || phase === 'hush' || phase === 'scream') {
         closeMic()
         goTo('heard-nothing')
       }
@@ -230,11 +445,13 @@ export default function App() {
       window.removeEventListener('pointermove', onPointerMove)
       document.removeEventListener('visibilitychange', onVisibility)
       closeMic()
+      state.link?.close()
+      state.link = null
       scene.current?.dispose()
       scene.current = null
       speakers.dispose()
     }
-  }, [closeMic, goTo, paintLetters])
+  }, [closeMic, endDuel, goTo, paintLetters])
 
   // Drawn ahead of time: phones only open the share sheet straight from a tap.
   useEffect(() => {
@@ -248,12 +465,17 @@ export default function App() {
     }
   }, [phase, result, dark])
 
-  const start = (quietly: boolean) => {
+  const start = (next: Mode) => {
     const state = live.current
+    const quietly = next === 'quiet'
     const jarIsWhole = phase !== 'intro' && phase !== 'result'
     const words = target.trim()
     closeMic()
     const attempt = state.attempt
+    if (next === 'solo' || quietly) endDuel()
+    state.mode = next
+    setMode(next)
+    setTheyWantRematch(false)
     state.quiet = quietly
     state.target = words
     state.scream = NEW_SCREAM
@@ -265,8 +487,8 @@ export default function App() {
     setWaiting(false)
     speaker.current?.stop()
     speaker.current?.unlock(!quietly)
-    scene.current?.setLabel(words)
-    scene.current?.gather()
+    scene.current?.mine.setLabel(words)
+    scene.current?.mine.gather()
     goTo('gather')
     if (jarIsWhole) state.elapsed = GATHER_SECONDS
     else speaker.current?.gather()
@@ -275,6 +497,7 @@ export default function App() {
     const lost = () => {
       if (live.current.attempt !== attempt) return
       closeMic()
+      endDuel()
       goTo('no-mic')
     }
     Mic.open(lost).then(
@@ -285,15 +508,29 @@ export default function App() {
       (error: unknown) => {
         if (live.current.attempt !== attempt) return
         closeMic()
+        endDuel()
         const denied = error instanceof DOMException && error.name === 'NotAllowedError'
         goTo(denied ? 'blocked' : 'no-mic')
       },
     )
   }
 
+  const goHome = () => {
+    closeMic()
+    endDuel()
+    // The opening page floats over loose glass, so a whole jar has to go.
+    if (phase !== 'result') scene.current?.mine.shatter(0.5)
+    goTo('intro')
+  }
+
+  const shareResult = () => {
+    if (!result) return
+    share(result, picture.current).catch((error: unknown) => console.error('Could not share', error))
+  }
+
   const smash = () => {
     live.current.tapEnergy += TAP_KICK
-    scene.current?.nudge()
+    scene.current?.mine.nudge()
     speaker.current?.clink()
     vibrate(8)
   }
@@ -313,7 +550,9 @@ export default function App() {
   }
 
   const shows = (panel: Phase) => phase === panel || (phase === 'gather' && leaving === panel)
-  const hasProblem = phase === 'blocked' || phase === 'no-mic' || phase === 'heard-nothing'
+  const hasProblem = ['blocked', 'no-mic', 'heard-nothing', 'offline'].includes(phase)
+  /** What a problem screen goes back to. */
+  const retry = () => start(mode === 'solo' || mode === 'quiet' ? 'solo' : 'next')
   const showsLetters = phase === 'scream' || phase === 'blast' || phase === 'result'
 
   return (
@@ -341,7 +580,7 @@ export default function App() {
           <form
             onSubmit={(event) => {
               event.preventDefault()
-              start(false)
+              start('solo')
             }}
           >
             <div className="mt-6 sm:mt-8">
@@ -351,25 +590,36 @@ export default function App() {
               <button type="submit" className="lid-button">
                 Start
               </button>
-              <button type="button" className="text-button" onClick={() => start(true)}>
+              <button type="button" className="ring-button" onClick={() => start('next')}>
+                Scream with a stranger
+              </button>
+              <button type="button" className="text-button" onClick={() => start('quiet')}>
                 Can’t scream right now?
               </button>
             </div>
           </form>
-          <p className="mt-5 max-w-md text-base text-pretty text-cream/85">
-            Your mic only measures how loud you are, on this device. Nothing is recorded, saved or
-            sent.
+          <p className="mt-5 max-w-xl text-base text-pretty text-cream/85">
+            Your voice never leaves this device. The mic only measures how loud you are. With a
+            stranger, your loudness and country are sent, and may be replayed to someone later.
           </p>
         </Panel>
       )}
 
-      {(phase === 'gather' || phase === 'hush' || phase === 'scream') && (
+      {(phase === 'gather' || phase === 'hush' || phase === 'versus' || phase === 'scream') && (
         <div
           className="pointer-events-none absolute inset-x-0 top-[max(1.5rem,env(safe-area-inset-top))] px-6 text-center"
           aria-live="polite"
         >
           {phase === 'gather' && waiting && (
             <p className="text-2xl font-bold text-balance">Allow your mic so the jar can hear you</p>
+          )}
+          {phase === 'versus' && count > 0 && (
+            <>
+              <p className="text-xl font-extrabold sm:text-2xl">
+                {count > 2 ? 'Get ready to scream' : 'Shh…'}
+              </p>
+              <p className="shout mt-2 text-[min(24vw,15dvh)] text-lid">{count}</p>
+            </>
           )}
           {phase === 'hush' && <p className="shout text-5xl">Shh…</p>}
           {phase === 'scream' && (
@@ -391,7 +641,20 @@ export default function App() {
         </>
       )}
 
-      {shows('result') && result && (
+      {shows('result') && result?.duel && (
+        <DuelResultPanel
+          result={result}
+          leaving={phase === 'gather'}
+          canRematch={connected && !result.duel.saved && result.duel.outcome !== 'left'}
+          theyWantRematch={theyWantRematch}
+          onRematch={() => start('rematch')}
+          onNext={() => start('next')}
+          onShare={shareResult}
+          onHome={goHome}
+        />
+      )}
+
+      {shows('result') && result && !result.duel && (
         <Panel leaving={phase === 'gather'}>
           <div role="status">
             <p className="flex flex-wrap items-end gap-x-4 gap-y-2">
@@ -402,21 +665,13 @@ export default function App() {
             {result.target && <p className="mt-2 text-xl">at {result.target}</p>}
           </div>
           <div className="mt-7 flex flex-wrap items-center gap-x-7 gap-y-3 text-lg">
-            <button type="button" className="lid-button" onClick={() => start(result.quiet)}>
+            <button type="button" className="lid-button" onClick={() => start(result.quiet ? 'quiet' : 'solo')}>
               Go again
             </button>
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => {
-                share(result, picture.current).catch((error: unknown) =>
-                  console.error('Could not share', error),
-                )
-              }}
-            >
+            <button type="button" className="text-button" onClick={shareResult}>
               Share my scream
             </button>
-            <button type="button" className="text-button" onClick={() => goTo('intro')}>
+            <button type="button" className="text-button" onClick={goHome}>
               Start over
             </button>
           </div>
@@ -428,8 +683,8 @@ export default function App() {
           title="Let the jar hear you"
           text="Your browser is blocking the mic. Allow it for this page in the address bar, then ask again. If you opened this inside another app, open it in your browser."
           action="Ask again"
-          onAction={() => start(false)}
-          onSmash={() => start(true)}
+          onAction={retry}
+          onSmash={() => start('quiet')}
         />
       )}
       {phase === 'no-mic' && (
@@ -437,8 +692,8 @@ export default function App() {
           title="No mic found"
           text="Plug one in, or close any other app that is using it."
           action="Try again"
-          onAction={() => start(false)}
-          onSmash={() => start(true)}
+          onAction={retry}
+          onSmash={() => start('quiet')}
         />
       )}
       {phase === 'heard-nothing' && (
@@ -446,8 +701,39 @@ export default function App() {
           title="Not a peep"
           text="The jar didn’t hear a scream. Get closer to your mic and let it out."
           action="Try again"
-          onAction={() => start(false)}
-          onSmash={() => start(true)}
+          onAction={retry}
+          onSmash={() => start('quiet')}
+        />
+      )}
+
+      {phase === 'offline' && (
+        <Problem
+          title="Lost the connection"
+          text="The match ended early. Check your internet, and keep this page open while you play."
+          action="Find someone new"
+          onAction={retry}
+          onSmash={() => start('quiet')}
+        />
+      )}
+
+      {phase === 'search' && (
+        <Search
+          rematch={mode === 'rematch'}
+          slow={slow}
+          savedReady={savedReady}
+          onSaved={() => live.current.link?.send({ type: 'saved' })}
+          onNext={() => start('next')}
+          onCancel={goHome}
+        />
+      )}
+      {versus && (phase === 'versus' || phase === 'scream' || phase === 'blast') && (
+        <Names
+          you={{ name: 'You', score: scores.me }}
+          them={{
+            name: countryTitle(versus.them),
+            note: versus.saved ? 'Recorded earlier' : undefined,
+            score: scores.them,
+          }}
         />
       )}
 

@@ -33,7 +33,7 @@ const VOICED = 0.06
 /** A full-volume scream fills the jar in about this many seconds. */
 const FILL_SECONDS = 2.8
 const FULL_HOLD_SECONDS = 2.5
-const LETTER_SECONDS = 0.17
+export const LETTER_SECONDS = 0.17
 /** Enough noise to count as a scream. */
 const REAL_PRESSURE = 0.03
 /** The jar bursts early once a scream has clearly ended. */

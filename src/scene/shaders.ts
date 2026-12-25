@@ -33,6 +33,7 @@ uniform float uGather;
 uniform float uFlow;
 uniform float uPower;
 uniform float uReduced;
+uniform float uFade;
 uniform float uScale;
 uniform float uCameraDistance;
 uniform vec2 uView;
@@ -59,7 +60,7 @@ Flight fly(vec3 home, vec3 target, float seed) {
     float clock = returning ? uGather / 1.2 : uShatter / 0.7;
     bool swapped = clock >= 1.0;
     flight.away = returning == swapped ? 0.0 : 1.0;
-    flight.alpha = swapped ? min(1.0, clock - 1.0) : 1.0 - clock;
+    flight.alpha = (swapped ? min(1.0, clock - 1.0) : 1.0 - clock) * uFade;
     flight.at = mix(home, target, flight.away);
     return flight;
   }
@@ -71,7 +72,7 @@ Flight fly(vec3 home, vec3 target, float seed) {
   float pull = clamp((uGather - landing + 1.7) / 1.7, 0.0, 1.0);
   pull = pull * pull * pull * (pull * (pull * 6.0 - 15.0) + 10.0);
   flight.away = travel * (1.0 - pull);
-  flight.alpha = 1.0;
+  flight.alpha = uFade;
 
   vec3 p = mix(home, target, travel);
   // A weak blast has no lift, so the pieces sag before they float off.

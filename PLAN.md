@@ -1,6 +1,6 @@
 # Scream Jar: plan
 
-Status: v1 built. See "To check on real devices" before launch.
+Status: v1 and "scream with a stranger" are built. See "To check on real devices" before launch.
 
 ## Screens
 
@@ -85,7 +85,7 @@ Everything above.
 
 ## Later
 
-Saved video clip, leaderboard, challenge a friend, more containers, multiple rounds.
+Saved video clip, X link preview, invite a friend by link, rare jars.
 
 ## To check on real devices
 

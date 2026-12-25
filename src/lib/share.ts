@@ -1,4 +1,6 @@
+import { someoneIn } from './country'
 import { drawLetters, FONT } from './letters'
+import type { Finish } from './protocol'
 import type { Theme } from './themes'
 
 export type Result = {
@@ -7,6 +9,25 @@ export type Result = {
   target: string
   quiet: boolean
   letters: number[]
+  duel: DuelResult | null
+}
+
+export type DuelResult = {
+  /** Country code, or null when unknown. */
+  them: string | null
+  theirs: Finish
+  /** `left` means they went before finishing. */
+  outcome: 'win' | 'lose' | 'draw' | 'left'
+  /** They were a saved scream, not a live person. */
+  saved: boolean
+}
+
+export function duelHeadline({ them, outcome }: DuelResult) {
+  const someone = someoneIn(them)
+  if (outcome === 'win') return `I out-screamed ${someone}`
+  if (outcome === 'lose') return `${someone[0].toUpperCase()}${someone.slice(1)} out-screamed me`
+  if (outcome === 'draw') return `I tied with ${someone}`
+  return `I scared off ${someone}`
 }
 
 const WIDTH = 1080
@@ -29,11 +50,19 @@ export function drawCard(result: Result, theme: Theme, blast: HTMLCanvasElement 
   context.fillRect(0, 0, WIDTH, HEIGHT)
 
   context.fillStyle = theme.shout
-  drawLetters(context, result.letters, result.quiet, { x: 24, y: 130, width: WIDTH - 48, height: 780 })
+  const { duel } = result
+  const box = { x: 24, y: 130, width: WIDTH - 48, height: 780 }
+  if (duel) {
+    const width = WIDTH / 2 - 36
+    drawLetters(context, result.letters, false, { ...box, width })
+    drawLetters(context, duel.theirs.letters, false, { ...box, x: WIDTH / 2 + 12, width })
+  } else drawLetters(context, result.letters, result.quiet, box)
 
   if (blast) {
     // Fill the top of the card with the middle of the blast.
-    const scale = Math.max(WIDTH / blast.width, 1000 / blast.height)
+    const cover = Math.max(WIDTH / blast.width, 1000 / blast.height)
+    // Two jars stand wide apart, so don't crop them off the sides.
+    const scale = duel ? Math.min(cover, (WIDTH * 1.25) / blast.width) : cover
     const width = blast.width * scale
     const height = blast.height * scale
     context.drawImage(blast, (WIDTH - width) / 2, 520 - height / 2, width, height)
@@ -57,12 +86,14 @@ export function drawCard(result: Result, theme: Theme, blast: HTMLCanvasElement 
   context.fillText(score, MARGIN - 8, 1096)
   context.fillStyle = CREAM
   context.font = `700 40px ${FONT}`
-  context.fillText('scream power', MARGIN + scoreWidth + 12, 1096)
+  const beside = duel && duel.outcome !== 'left' ? `to ${duel.theirs.score}` : 'scream power'
+  context.fillText(beside, MARGIN + scoreWidth + 12, 1096)
 
+  const headline = duel ? duelHeadline(duel) : result.rank
   let size = 84
   do context.font = `900 ${size--}px ${FONT}`
-  while (context.measureText(result.rank).width > WIDTH - MARGIN * 2)
-  context.fillText(result.rank, MARGIN, 1182)
+  while (context.measureText(headline).width > WIDTH - MARGIN * 2)
+  context.fillText(headline, MARGIN, 1182)
   if (result.target) {
     size = 40
     do context.font = `600 ${size--}px ${FONT}`
@@ -80,7 +111,9 @@ export const toFile = (canvas: HTMLCanvasElement) =>
     canvas.toBlob((blob) => resolve(blob && new File([blob], 'scream-jar.png', { type: 'image/png' })), 'image/png')
   })
 
-export function shareText({ score, rank, target, quiet }: Result) {
+export function shareText({ score, rank, target, quiet, duel }: Result) {
+  if (duel?.outcome === 'left') return `${duelHeadline(duel)}. Scream power ${score}.`
+  if (duel) return `${duelHeadline(duel)}, ${score} to ${duel.theirs.score}.`
   const at = target ? ` at ${target}` : ''
   return quiet
     ? `I silently smashed a jar${at}. Scream power ${score}.`
