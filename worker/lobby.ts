@@ -135,9 +135,9 @@ export class Lobby {
   private rematch(player: Player) {
     const { opponent } = player
     if (!opponent) return player.send({ type: 'left' })
-    if (player.playing || opponent.playing) return
+    if (player.playing) return
     player.wantsRematch = true
-    if (opponent.wantsRematch) this.match(player, opponent)
+    if (opponent.wantsRematch && !opponent.playing) this.match(player, opponent)
     else opponent.send({ type: 'rematch' })
   }
 
